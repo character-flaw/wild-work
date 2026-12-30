@@ -716,6 +716,17 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 	if err != nil {
 		return nil, err
 	}
+	// 上游对 query / user_input.query 字段有 512 KiB 硬上限（见 maxAgentV3QueryBytes）：
+	// 超限时丢弃最旧的非 system 消息（保留 system 与最近上下文），仍超限再截断提示词。
+	if agentV3QueryOverBudget(prompt, imageIDs) {
+		origPromptLen := len(prompt)
+		prompt, sysPrompt, imageIDs, err = fitAgentV3Prompt(msgs, opts.UploadImage, prompt, sysPrompt, imageIDs)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("agent-v3 query over budget uid=%s model=%s prompt_bytes=%d -> %d（已裁剪历史/截断）",
+			acct.UID, opts.ModelKey, origPromptLen, len(prompt))
+	}
 	servers, toolNames, allowed := BuildAgentV3ToolSpecs(payload)
 	rawRules := make([]any, 0, 1)
 	if sysPrompt != "" {
@@ -741,17 +752,14 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 		return nil, err
 	}
 	userMessages := []any{map[string]any{"type": "text", "text_content": prompt}}
-	queryItems := []any{map[string]any{"type": "text", "data": map[string]any{"content": prompt}}}
 	// 当前轮图片：user_input.messages 用 {"type":"image","image_id":...}，query 同步一份。
 	for _, id := range imageIDs {
 		userMessages = append(userMessages, map[string]any{"type": "image", "image_id": id})
-		queryItems = append(queryItems, map[string]any{"type": "image", "data": map[string]any{"image_id": id}})
 	}
-	queryBytes, err := marshalNoEscape(queryItems)
+	query, err := agentV3QueryJSON(prompt, imageIDs)
 	if err != nil {
 		return nil, err
 	}
-	query := string(queryBytes)
 	sessionID := av3RandHex(12) // 24 hex chars
 	userInputID := av3RandHex(12)
 	body := map[string]any{
@@ -835,6 +843,123 @@ func BuildAgentV3Request(acct *auth.Auth, payload map[string]any, opts AgentV3Op
 		Effort:         opts.Effort,
 		PromptChars:    utf8.RuneCountInString(prompt),
 	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// query 长度预算（上游 512 KiB 硬上限）
+// ---------------------------------------------------------------------------
+
+// maxAgentV3QueryBytes 上游对 query / user_input.query 字段的硬上限。
+//
+// 2026-12-30 实测（create_agent_task，deepseek-v4.1-flash / DeepSeek-V4-Pro-Official 同）：
+// 该字段在请求体中序列化后超过 524,288 字节（512 KiB）即回
+// 403 {"code":4011,"message":"access_rejected [U002]"}（与 available_tool_list 不足同码）：
+//   - query 序列化长度 524,262 → 200；524,302 → 403；
+//   - 把 query 换短、其余字段仍带大 prompt → 200（证明限的是 query 字段本身）；
+//   - 给请求体加 2.7MB 无关字段 → 200（不是整包大小限制）；
+//   - 换行多的文本按 JSON 转义后（\n 占 2~3 字节）更容易触线。
+//
+// 构建预算取 500,000 字节，留约 4.6% 余量。
+const maxAgentV3QueryBytes = 500000
+
+// agentV3QueryJSON 构造 query / user_input.query 的 JSON 字符串。
+func agentV3QueryJSON(prompt string, imageIDs []string) (string, error) {
+	queryItems := []any{map[string]any{"type": "text", "data": map[string]any{"content": prompt}}}
+	for _, id := range imageIDs {
+		queryItems = append(queryItems, map[string]any{"type": "image", "data": map[string]any{"image_id": id}})
+	}
+	b, err := marshalNoEscape(queryItems)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// jsonEscapedLen 返回 s 作为 JSON 字符串值序列化后的字节数（不含两侧引号）。
+func jsonEscapedLen(s string) int {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
+		return len(s)
+	}
+	return len(b) - 2
+}
+
+// agentV3QueryOverBudget 判断 query 字段序列化后是否超过上游预算。
+func agentV3QueryOverBudget(prompt string, imageIDs []string) bool {
+	q, err := agentV3QueryJSON(prompt, imageIDs)
+	if err != nil {
+		return false
+	}
+	return jsonEscapedLen(q) > maxAgentV3QueryBytes
+}
+
+// fitAgentV3Prompt 在 query 超限时收缩对话：
+//  1. 二分「保留最近 k 条非 system 消息」（system 消息始终保留）并重展平；
+//  2. 单条消息仍超限时，截断展平后的 prompt（保留开头，末尾加截断标记）。
+func fitAgentV3Prompt(msgs []any, upload AgentV3ImageUploader, prompt, sysPrompt string, imageIDs []string) (string, string, []string, error) {
+	var sysMsgs, rest []any
+	for _, mi := range msgs {
+		m, _ := mi.(map[string]any)
+		role := ""
+		if m != nil {
+			role = strings.ToLower(strings.TrimSpace(agentV3Str(m["role"])))
+		}
+		if role == "system" || role == "developer" {
+			sysMsgs = append(sysMsgs, mi)
+		} else {
+			rest = append(rest, mi)
+		}
+	}
+	// 二分找最大的可行 k（保留最近 k 条非 system 消息，k>=1）。
+	lo, hi := 1, len(rest)
+	bestPrompt, bestSys, bestIDs := "", sysPrompt, imageIDs
+	found := false
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		kept := make([]any, 0, len(sysMsgs)+mid)
+		kept = append(kept, sysMsgs...)
+		kept = append(kept, rest[len(rest)-mid:]...)
+		p, s, ids, ferr := flattenAgentV3(kept, upload, AgentV3MaxImageBytes, AgentV3MaxTotalImageBytes)
+		if ferr != nil || agentV3QueryOverBudget(p, ids) {
+			hi = mid - 1
+			continue
+		}
+		bestPrompt, bestSys, bestIDs = p, s, ids
+		found = true
+		lo = mid + 1
+	}
+	if found {
+		return bestPrompt, bestSys, bestIDs, nil
+	}
+	// 单条消息也超限：截断 prompt 本身（保留开头）。
+	tp, tids := truncateAgentV3Prompt(prompt, imageIDs)
+	return tp, sysPrompt, tids, nil
+}
+
+// truncateAgentV3Prompt 把 prompt 截断到 query 预算内：保留开头（消息主体），
+// 末尾加截断标记；截断点按 UTF-8 字符边界对齐。
+func truncateAgentV3Prompt(prompt string, imageIDs []string) (string, []string) {
+	const marker = "\n...[内容过长，已截断]"
+	if q, err := agentV3QueryJSON(marker, imageIDs); err != nil || jsonEscapedLen(q) > maxAgentV3QueryBytes {
+		imageIDs = nil // 极端情况：图片条目占满预算，先舍弃图片
+	}
+	lo, hi := 0, len(prompt)
+	best := 0
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		for mid < len(prompt) && !utf8.RuneStart(prompt[mid]) {
+			mid++
+		}
+		cand := prompt[:mid] + marker
+		q, qerr := agentV3QueryJSON(cand, imageIDs)
+		if qerr == nil && jsonEscapedLen(q) <= maxAgentV3QueryBytes {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return prompt[:best] + marker, imageIDs
 }
 
 // ---------------------------------------------------------------------------

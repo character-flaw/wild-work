@@ -255,3 +255,68 @@ func TestChatStreamT2HTTPErrorClassify(t *testing.T) {
 		t.Fatalf("4011 限流应归 ErrSoftRate，got %v", got)
 	}
 }
+
+// TestBuildAgentV3RequestTrimsOversizedPrompt 单条超大消息（query 序列化后超 512KiB 上限）
+// 必须被截断到预算内，并带截断标记（上游超限回 403 access_rejected [U002]）。
+func TestBuildAgentV3RequestTrimsOversizedPrompt(t *testing.T) {
+	payload := map[string]any{
+		"model": "deepseek-v4.1-flash",
+		"messages": []any{
+			map[string]any{"role": "system", "content": "sys"},
+			map[string]any{"role": "user", "content": strings.Repeat("a", 700000)},
+		},
+	}
+	req, err := BuildAgentV3Request(testT2Auth(), payload, AgentV3Options{ModelKey: "deepseek-v4.1-flash", SessionScope: "s1"})
+	if err != nil {
+		t.Fatalf("BuildAgentV3Request: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	ui, _ := body["user_input"].(map[string]any)
+	q, _ := ui["query"].(string)
+	if got := jsonEscapedLen(q); got > maxAgentV3QueryBytes {
+		t.Fatalf("query 序列化后仍超预算: %d > %d", got, maxAgentV3QueryBytes)
+	}
+	if !strings.Contains(q, "内容过长，已截断") {
+		t.Fatal("截断后的 query 应带截断标记")
+	}
+	if body["config_name"] != "deepseek-v4.1-flash" {
+		t.Fatalf("config_name=%v", body["config_name"])
+	}
+}
+
+// TestBuildAgentV3RequestDropsOldestMessages 多条消息超预算时：丢弃最旧的非 system 消息，
+// 保留 system 与最近的消息（不丢最新上下文）。
+func TestBuildAgentV3RequestDropsOldestMessages(t *testing.T) {
+	payload := map[string]any{
+		"model": "m",
+		"messages": []any{
+			map[string]any{"role": "system", "content": "SYS-MARKER"},
+			map[string]any{"role": "user", "content": "OLD-" + strings.Repeat("x", 600000)},
+			map[string]any{"role": "assistant", "content": "A"},
+			map[string]any{"role": "user", "content": "LATEST-MARKER"},
+		},
+	}
+	req, err := BuildAgentV3Request(testT2Auth(), payload, AgentV3Options{ModelKey: "m", SessionScope: "s1"})
+	if err != nil {
+		t.Fatalf("BuildAgentV3Request: %v", err)
+	}
+	var body map[string]any
+	_ = json.Unmarshal(req.Body, &body)
+	ui, _ := body["user_input"].(map[string]any)
+	q, _ := ui["query"].(string)
+	if got := jsonEscapedLen(q); got > maxAgentV3QueryBytes {
+		t.Fatalf("query 仍超预算: %d", got)
+	}
+	if !strings.Contains(q, "LATEST-MARKER") {
+		t.Fatal("应保留最新的消息")
+	}
+	if strings.Contains(q, "OLD-") {
+		t.Fatal("应丢弃最旧的大消息")
+	}
+	if !strings.Contains(string(req.Body), "SYS-MARKER") {
+		t.Fatal("system 消息应保留")
+	}
+}
