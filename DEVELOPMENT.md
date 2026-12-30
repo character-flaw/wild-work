@@ -101,13 +101,17 @@ Global: chatBase=`www.workbuddy.ai`, billingBase=`www.workbuddy.ai`
 | 用途 | 端点 | 鉴权 |
 |------|------|------|
 | 刷新 token | `POST {oauthBase}/cloudide/api/v3/trae/oauth/ExchangeToken` | OAuth 头 |
-| 聊天 | `POST {agentBase}/api/agent/v3/llm_utils_chat` | SOLOHeaders（Cloud-IDE-JWT） |
+| 聊天 | `POST {t2Base}/api/agent/v3/create_agent_task`（T2，masticate 加密体 + BuildAgentV3Headers） | Cloud-IDE-JWT |
+| 聊天（旧 T1，已停用） | `POST {agentBase}/api/agent/v3/llm_utils_chat` | SOLOHeaders（Cloud-IDE-JWT） |
 | 模型列表 | `POST {agentBase}/api/ide/v1/get_detail_param` | SOLOHeaders |
 | 余额 | `POST {ugBase}/trae/api/v2/pay/web_user_ent_usage` | UgHeaders |
 | 签到 | `POST {ugBase}/trae/api/v2/ug/checkin_credits/status` + `/claim` | UgHeaders |
 | 登录 | PKCE + 回调端口轮询 | 无 |
 
-Agent: `trae-api-cn.mchost.guru`, UG: `api.trae.cn`, OAuth: `api.trae.com.cn`
+Agent（模型表/定价）: `trae-api-cn.mchost.guru`, T2 聊天: `api5-normal.mchost.guru`, UG: `api.trae.cn`, OAuth: `api.trae.com.cn`
+
+**聊天为什么走 T2**（2026-12-30）：上游对 T1 `llm_utils_chat` 返回 `403 {"code":4011,"message":"access_rejected [U002]"}`（同账号走 T2 正常出字），
+故 `ChatStream` 改为构造 `create_agent_task` 报文并加密发送（`agent_v3*.go`），返回流经 `t2_bridge.go` 解码回 SOLO SSE 供 `Stream`/`Aggregate` 消费。
 
 **TraeCode（`traecode/*`）**：同一上游的 `function=solo_agent`（TraeWork 是 `solo_work_lite`），
 账号体系与签到调度完全共享（`traework.NewTraeCode()`），仅模型集与定价分组不同。

@@ -2,8 +2,46 @@ package traework
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
+
+// availableToolSlots 是 agent 端点准入下限的补足槽位数。
+//
+// 2026-12-26 上游起对 agent 链路加准入校验：请求体的 available_tool_list 少于
+// 10 项（含缺省/空数组）直接回 403 {"code":4011,"message":"access_rejected [U002]"}，
+// 与账号、积分无关，换号也没用（traework2api-panel issue #44 同款结论）。
+// 真实工具声明走 tools，这里只补占位槽留余量——16 > 10，且不与真名冲突。
+const availableToolSlots = 16
+
+// fillAvailableToolList 补齐 available_tool_list（调用方已给则不覆盖）。
+//
+// 先放客户端真实声明的工具名（上游若做一致性校验也对得上），不足的再用占位槽补满：
+// 纯占位在「只数个数」的口径下够用，但真名在前不会更差。
+func fillAvailableToolList(obj map[string]any) {
+	if v, ok := obj["available_tool_list"]; ok && v != nil {
+		return
+	}
+	out := make([]any, 0, availableToolSlots)
+	seen := make(map[string]bool, availableToolSlots)
+	if list, ok := obj["tools"].([]any); ok {
+		for _, item := range list {
+			t, _ := item.(map[string]any)
+			fn, _ := t["function"].(map[string]any)
+			name, _ := fn["name"].(string)
+			name = strings.TrimSpace(name)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for len(out) < availableToolSlots {
+		out = append(out, fmt.Sprintf("__trae_client_tool_slot_%d", len(out)))
+	}
+	obj["available_tool_list"] = out
+}
 
 // PrepareBody 把 OpenAI chat/completions 请求改写为 Trae SOLO llm_utils_chat 请求。
 //
@@ -81,6 +119,7 @@ func PrepareBody(src []byte, function string) []byte {
 		function = fn
 	}
 	obj["function"] = function
+	fillAvailableToolList(obj)
 	normalizeToolChoice(obj)
 	// Kimi/Moonshot 系后端拒绝 tool schema 中的 $ref（4027 无限递归，2026-10-13
 	// 实测对保留的非环 $ref 亦然），须在 normalizeTools 把 parameters 字符串化

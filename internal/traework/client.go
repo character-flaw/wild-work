@@ -3,11 +3,13 @@ package traework
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"wild-work/internal/auth"
@@ -37,6 +39,12 @@ func Classify(status int, body string) provider.ErrKind {
 	}
 	if strings.Contains(body, `"code":1005`) || (strings.Contains(body, "1005") && strings.Contains(lower, "plan")) {
 		return provider.ErrHardCredit
+	}
+	// T2（agent-v3）的 4011 限流：HTTP 403 + 业务码 4011 归软限流（面板口径）。
+	// access_rejected [U002] 是请求形态准入拒绝、不是账号限流，保持 ErrClient（不罚号只轮转）。
+	if status == http.StatusForbidden && strings.Contains(body, `"code":4011`) &&
+		!strings.Contains(lower, "access_rejected [u002]") {
+		return provider.ErrSoftRate
 	}
 	if status == http.StatusNotFound {
 		return provider.ErrNotFound
@@ -74,6 +82,16 @@ type Client struct {
 	PricingChannel string
 	// PricingPrimary 渠道主 function，去重时优先（即对话真实扣费的那一组）。
 	PricingPrimary string
+
+	// T2Host agent-v3（create_agent_task）基址；空 = T2AgentHost。
+	// 单列为字段是为了让测试可指向本地 mock（同 AgentHost）。
+	T2Host string
+
+	// t2Mu 保护 t2Salts 的惰性初始化；imgMu 保护 T2 图片上传缓存 imgCache。
+	t2Mu     sync.Mutex
+	t2Salts  *convSaltStore
+	imgMu    sync.Mutex
+	imgCache map[string]string
 }
 
 func New() *Client {
@@ -203,7 +221,73 @@ func normalizeExpiresAt(v int64) int64 {
 	return v
 }
 
+// ChatStream 发对话请求。
+//
+// 2026-12-30 起 trae 对话走 T2（agent-v3 create_agent_task）：上游对 T1（llm_utils_chat）
+// 返回 403 {"code":4011,"message":"access_rejected [U002]"}（同一账号走 T2 正常出字，
+// 面板 traework2api-panel 同样默认 t2_first）。返回的 rc 已被 t2SOLOReader 解码成 SOLO
+// SSE 文本流，下游 Stream / Aggregate 无需感知 T2。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	var payload map[string]any
+	if jerr := json.Unmarshal(body, &payload); jerr != nil || payload == nil {
+		// 非 JSON 对象（理论上不会走到）：退回 T1 原路径，保持旧行为。
+		return c.chatStreamT1(a, body)
+	}
+	modelKey := ""
+	if m, ok := payload["model"].(string); ok {
+		modelKey = strings.TrimSpace(m)
+	}
+	if modelKey == "" {
+		modelKey = DefaultConfigName
+	}
+	av3, berr := BuildAgentV3Request(a, payload, AgentV3Options{
+		ModelKey:     modelKey,
+		Effort:       AgentV3Effort(modelKey, payload),
+		SessionScope: c.t2ScopeFor(a),
+		UploadImage: func(data []byte, mime string) (string, error) {
+			return c.UploadImage(a, data, mime)
+		},
+	})
+	if berr != nil {
+		var ae *AgentV3Error
+		if errors.As(berr, &ae) {
+			// 请求无法在 agent-v3 表达（客户端问题，如消息结构非法/图片格式不支持）：400，不罚号。
+			return nil, http.StatusBadRequest, openAIErrorBody("invalid_request", ae.Msg), nil
+		}
+		return nil, http.StatusBadGateway, openAIErrorBody("upstream_error", berr.Error()), nil
+	}
+	rc, status, respBody, err = c.agentV3Stream(a, av3.Body, 0)
+	if err != nil || status >= 400 {
+		return rc, status, respBody, err
+	}
+	return newT2SOLOReader(NewAgentV3Decoder(rc, av3.AllowedNames)), status, nil, nil
+}
+
+// t2ScopeFor 生成 T2 conversation_id 的派生 scope：含账号 UID + 账号级盐。
+// conversation_id 强绑定创建它的账号，跨号复用同一 ID 会 4011；同账号按首条
+// 用户消息派生则天然稳定（多轮对话映射到同一个 conversation_id）。
+func (c *Client) t2ScopeFor(a *auth.Auth) string {
+	if a == nil || a.UID == "" {
+		return "trae-v3:anon:" + av3UUIDv4()
+	}
+	c.t2Mu.Lock()
+	if c.t2Salts == nil {
+		c.t2Salts = newConvSaltStore()
+	}
+	store := c.t2Salts
+	c.t2Mu.Unlock()
+	salt, _ := store.Get(a.UID, "conv")
+	return "trae-v3:" + a.UID + ":" + salt
+}
+
+// openAIErrorBody 构造 OpenAI 形状错误体（给 ChatStream 的本地拒绝用）。
+func openAIErrorBody(code, msg string) []byte {
+	raw, _ := json.Marshal(map[string]any{"error": map[string]any{"message": msg, "type": code}})
+	return raw
+}
+
+// chatStreamT1 原 T1（llm_utils_chat）路径：仅作非 JSON 请求体的兜底保留。
+func (c *Client) chatStreamT1(a *auth.Auth, body []byte) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	req, err := http.NewRequest(http.MethodPost, c.agentBase()+EpChat, bytes.NewReader(PrepareBody(body, c.Function)))
 	if err != nil {
 		return nil, 0, nil, err

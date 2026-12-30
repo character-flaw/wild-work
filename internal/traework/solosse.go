@@ -81,6 +81,13 @@ func (e *SOLOStreamError) Kind() provider.ErrKind {
 		return provider.ErrHardCredit
 	case 3004, 9074:
 		return provider.ErrSoftRate
+	case 4011:
+		// 端点准入拒绝（access_rejected [U002]）是协议/请求形态问题，不是账号限流；
+		// 其余 4011 是限流（面板口径：access_rejected [U002] 不冷却，4011 软冷却）。
+		if strings.Contains(strings.ToLower(e.Msg), "access_rejected [u002]") {
+			return provider.ErrClient
+		}
+		return provider.ErrSoftRate
 	}
 	return provider.ErrClient
 }
