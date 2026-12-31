@@ -256,7 +256,7 @@ func TestChatStreamT2HTTPErrorClassify(t *testing.T) {
 	}
 }
 
-// TestBuildAgentV3RequestTrimsOversizedPrompt 单条超大消息（query 序列化后超 512KiB 上限）
+// TestBuildAgentV3RequestTrimsOversizedPrompt 单条超大消息（user_input 序列化后超 256KiB 上限）
 // 必须被截断到预算内，并带截断标记（上游超限回 403 access_rejected [U002]）。
 func TestBuildAgentV3RequestTrimsOversizedPrompt(t *testing.T) {
 	payload := map[string]any{
@@ -276,8 +276,8 @@ func TestBuildAgentV3RequestTrimsOversizedPrompt(t *testing.T) {
 	}
 	ui, _ := body["user_input"].(map[string]any)
 	q, _ := ui["query"].(string)
-	if got := jsonEscapedLen(q); got > maxAgentV3QueryBytes {
-		t.Fatalf("query 序列化后仍超预算: %d > %d", got, maxAgentV3QueryBytes)
+	if rawUI, merr := marshalNoEscape(ui); merr != nil || len(rawUI) > maxAgentV3UserInputBytes {
+		t.Fatalf("user_input 序列化后仍超预算: %d > %d (err=%v)", len(rawUI), maxAgentV3UserInputBytes, merr)
 	}
 	if !strings.Contains(q, "内容过长，已截断") {
 		t.Fatal("截断后的 query 应带截断标记")
@@ -307,8 +307,8 @@ func TestBuildAgentV3RequestDropsOldestMessages(t *testing.T) {
 	_ = json.Unmarshal(req.Body, &body)
 	ui, _ := body["user_input"].(map[string]any)
 	q, _ := ui["query"].(string)
-	if got := jsonEscapedLen(q); got > maxAgentV3QueryBytes {
-		t.Fatalf("query 仍超预算: %d", got)
+	if rawUI, merr := marshalNoEscape(ui); merr != nil || len(rawUI) > maxAgentV3UserInputBytes {
+		t.Fatalf("user_input 仍超预算: %d (err=%v)", len(rawUI), merr)
 	}
 	if !strings.Contains(q, "LATEST-MARKER") {
 		t.Fatal("应保留最新的消息")
